@@ -1,0 +1,329 @@
+void ensureConnected() {
+        if (connection && !connection->isClosed() && statement) return;
+        sql::mysql::MySQL_Driver* driver = sql::mysql::get_mysql_driver_instance();
+        connection.reset(driver->connect(host, username, password));
+        connection->setSchema(schema.empty() ? username : schema);
+        statement.reset(connection->createStatement());
+    }
+
+    static string trimAndUpperPrefix(const string& sqlText) {
+        size_t i = 0;
+        while (i < sqlText.size() && isspace(static_cast<unsigned char>(sqlText[i]))) ++i;
+        string prefix;
+        while (i < sqlText.size() && isalpha(static_cast<unsigned char>(sqlText[i])) && prefix.size() < 16) {
+            prefix.push_back(static_cast<char>(toupper(static_cast<unsigned char>(sqlText[i]))));
+            ++i;
+        }
+        return prefix;
+    }
+
+public:
+    MySQLFacade(const string& dbHost, const string& dbUser, const string& dbPass, const string& dbSchema = "")
+        : host(dbHost), username(dbUser), password(dbPass), schema(dbSchema) {}
+
+    SqlCommandResult sqlCommand(string command) {
+        ensureConnected();
+        SqlCommandResult out;
+        string kw = trimAndUpperPrefix(command);
+        bool isQuery = (kw == "SELECT" || kw == "SHOW" || kw == "DESCRIBE" || kw == "DESC" || kw == "EXPLAIN" || kw == "WITH");
+        if (isQuery) {
+            unique_ptr<sql::ResultSet> results(statement->executeQuery(command));
+            out.hasResultSet = true;
+            sql::ResultSetMetaData* meta = results->getMetaData();
+            size_t colCount = meta->getColumnCount();
+            out.headers.reserve(colCount);
+            out.widths.reserve(colCount);
+            for (size_t c = 1; c <= colCount; ++c) {
+                string label = meta->getColumnLabel(c).asStdString();
+                out.headers.push_back(label);
+                out.widths.push_back(max(max(label.size(), size_t(4)), size_t(meta->getColumnDisplaySize(c))));
+            }
+            while (results->next()) {
+                vector<string> r;
+                r.reserve(colCount);
+                for (size_t c = 1; c <= colCount; ++c) {
+                    r.push_back(results->isNull(c) ? "NULL" : results->getString(c).asStdString());
+                }
+                out.rows.push_back(move(r));
+            }
+        } else {
+            out.affectedRows = statement->executeUpdate(command);
+        }
+        return out;
+    }
+};
+
+class ResultPrinter {
+private:
+    void printBorder(const vector<size_t>& widths) const {
+        cout << '+';
+        for (size_t width : widths) {
+            cout << string(width + 2, '-') << '+';
+        }
+        cout << '\n';
+    }
+
+    void printRow(const vector<string>& row, const vector<size_t>& widths) const {
+        cout << '|';
+        for (size_t i = 0; i < row.size(); ++i) {
+            cout << ' ' << left << setw(static_cast<int>(widths[i])) << row[i] << " |";
+        }
+        cout << '\n';
+    }
+
+public:
+    void print(const SqlCommandResult& result) const {
+        if (!result.hasResultSet) {
+            cout << result.affectedRows << " row(s) affected\n\n";
+            return;
+        }
+        printBorder(result.widths);
+        printRow(result.headers, result.widths);
+        printBorder(result.widths);
+        for (const auto& r : result.rows) {
+            printRow(r, result.widths);
+        }
+        printBorder(result.widths);
+        cout << result.rows.size() << " row(s)\n\n";
+    }
+
+class TableManager {
+private:
+    MySQLFacade& facade;
+
+    static string trim(const string& s) {
+        size_t start = 0;
+        while (start < s.size() && isspace(static_cast<unsigned char>(s[start]))) ++start;
+        size_t end = s.size();
+        while (end > start && isspace(static_cast<unsigned char>(s[end - 1]))) --end;
+        return s.substr(start, end - start);
+    }
+
+    static vector<string> parseCsvLine(const string& line) {
+        vector<string> fields;
+        string current;
+        bool inQuotes = false;
+        for (size_t i = 0; i < line.size(); ++i) {
+            char ch = line[i];
+            if (ch == '"') {
+                if (inQuotes && i + 1 < line.size() && line[i + 1] == '"') {
+                    current.push_back('"');
+                    ++i;
+                } else {
+                    inQuotes = !inQuotes;
+                }
+            } else if (ch == ',' && !inQuotes) {
+                fields.push_back(trim(current));
+                current.clear();
+            } else {
+                current.push_back(ch);
+            }
+        }
+        fields.push_back(trim(current));
+        return fields;
+    }
+
+    static string escapeSqlString(const string& s) {
+        string out;
+        out.reserve(s.size());
+        for (char ch : s) {
+            if (ch == '\'' || ch == '\\') out.push_back('\\');
+            out.push_back(ch);
+        }
+        return out;
+    }
+
+    static string formatSqlValue(const string& raw, bool isNumericOrDate) {
+        string t = trim(raw);
+        string upper = t;
+        for (char& c : upper) c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+        if (t.empty() || upper == "NULL") return "NULL";
+        if (isNumericOrDate) {
+            bool looksLikeDate = (t.find('-') != string::npos && t.size() == 10 && isdigit(static_cast<unsigned char>(t[0])));
+            if (looksLikeDate) return "'" + escapeSqlString(t) + "'";
+            return t;
+        }
+        return "'" + escapeSqlString(t) + "'";
+    }
+
+    void populateFromCsv(const string& csvFilename, const string& tableName,
+                         const vector<string>& columns, const vector<bool>& isNumericOrDate,
+                         bool hasHeaderRow = true) {
+        ifstream file(csvFilename);
+        if (!file.is_open()) {
+            throw runtime_error("Failed to open CSV file: " + csvFilename);
+        }
+        string line;
+        bool firstLine = true;
+        while (getline(file, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (trim(line).empty()) continue;
+            if (firstLine && hasHeaderRow) {
+                firstLine = false;
+                vector<string> headerCheck = parseCsvLine(line);
+                if (!headerCheck.empty() && headerCheck[0] == columns[0]) continue;
+            }
+            firstLine = false;
+
+            vector<string> vals = parseCsvLine(line);
+            if (vals.size() != columns.size()) {
+                throw runtime_error("Column count mismatch in " + csvFilename + " (expected " +
+                                    to_string(columns.size()) + ", got " + to_string(vals.size()) + ")");
+            }
+
+            ostringstream sql;
+            sql << "INSERT INTO " << tableName << " (";
+            for (size_t i = 0; i < columns.size(); ++i) {
+                if (i > 0) sql << ", ";
+                sql << columns[i];
+            }
+            sql << ") VALUES (";
+            for (size_t i = 0; i < vals.size(); ++i) {
+                if (i > 0) sql << ", ";
+                sql << formatSqlValue(vals[i], isNumericOrDate[i]);
+            }
+            sql << ")";
+            facade.sqlCommand(sql.str());
+        }
+    }
+
+public:
+    explicit TableManager(MySQLFacade& dbFacade) : facade(dbFacade) {}
+
+    void createAndLoadTables() {
+        facade.sqlCommand("DROP TABLE IF EXISTS Enrollment, Offering, Course, Faculty, Student");
+
+        facade.sqlCommand("CREATE TABLE Course (CourseNo CHAR(6), CrsDesc VARCHAR(50), CrsUnits INTEGER, PRIMARY KEY (CourseNo))");
+        facade.sqlCommand("CREATE TABLE Enrollment (OfferNo INTEGER, StdNo CHAR(11), EnrGrade DECIMAL(3,2), PRIMARY KEY (OfferNo, StdNo))");
+        facade.sqlCommand("CREATE TABLE Faculty (FacNo CHAR(11), FacFirstName VARCHAR(30), FacLastName VARCHAR(30), FacCity VARCHAR(30),FacState CHAR(2), FacDept CHAR(10), FacRank CHAR(4), FacSalary DECIMAL(10,2), FacSupervisor CHAR(11), FacHireDate DATE, FacZipCode CHAR(10), PRIMARY KEY (FacNo))");
+        facade.sqlCommand("CREATE TABLE Offering (OfferNo INTEGER, CourseNo CHAR(6), OffTerm CHAR(6), OffYear INTEGER, OffLocation VARCHAR(30), OffTime VARCHAR(10), FacNo CHAR(11), OffDays CHAR(6) DEFAULT 'MW', PRIMARY KEY (OfferNo))");
+        facade.sqlCommand("CREATE TABLE Student (StdNo CHAR(11), StdFirstName VARCHAR(50), StdLastName VARCHAR(50), StdCity VARCHAR(50), StdState CHAR(2), StdZip CHAR(10), StdMajor CHAR(6), StdClass CHAR(6), StdGPA DECIMAL(3,2) DEFAULT 0, PRIMARY KEY (StdNo))");
+
+        populateFromCsv("course.csv", "Course",
+                        {"CourseNo", "CrsDesc", "CrsUnits"},
+                        {false, false, true});
+        populateFromCsv("enrollment.csv", "Enrollment",
+                        {"OfferNo", "StdNo", "EnrGrade"},
+                        {true, false, true});
+        populateFromCsv("faculty.csv", "Faculty",
+                        {"FacNo", "FacFirstName", "FacLastName", "FacCity", "FacState", "FacDept", "FacRank", "FacSalary", "FacSupervisor", "FacHireDate", "FacZipCode"},
+                        {false, false, false, false, false, false, false, true, false, true, false});
+        populateFromCsv("offering.csv", "Offering",
+                        {"OfferNo", "CourseNo", "OffTerm", "OffYear", "OffLocation", "OffTime", "FacNo", "OffDays"},
+                        {true, false, false, true, false, false, false, false});
+        populateFromCsv("student.csv", "Student",
+                        {"StdNo", "StdFirstName", "StdLastName", "StdCity", "StdState", "StdZip", "StdMajor", "StdClass", "StdGPA"},
+                        {false, false, false, false, false, false, false, false, true});
+    }
+};
+
+class Assignment8 {
+private:
+    MySQLFacade facade;
+    TableManager tables;
+    ResultPrinter printer;
+
+    void query(int number, const string& description, const string& selectSQL,
+               const string& changeSQL = "", int expectedAffected = 1) {
+        cout << number << ". " << description << "\n";
+        if (!changeSQL.empty()) {
+            SqlCommandResult modRes = facade.sqlCommand(changeSQL);
+            if (modRes.affectedRows != expectedAffected) {
+                throw runtime_error("Expected " + to_string(expectedAffected) +
+                                    " affected row(s); received " + to_string(modRes.affectedRows));
+            }
+        }
+        SqlCommandResult results = facade.sqlCommand(selectSQL);
+        printer.print(results);
+    }
+
+public:
+    Assignment8(const string& host, const string& username, const string& password)
+        : facade(host, username, password, username), tables(facade) {}
+
+    void createTables() { tables.createAndLoadTables(); }
+
+    void runQueries() {
+        query(1,
+            "Retrieve all student information for those whose major is 'IS' from the Student table.",
+            "SELECT * FROM Student WHERE StdMajor = 'IS'");
+
+        query(2,
+            "Retrieve the student numbers (StdNo) of students who have enrolled in more than two courses from the Enrollment table.",
+            "SELECT StdNo FROM Enrollment GROUP BY StdNo HAVING COUNT(*) > 2");
+
+        query(3,
+            "List the first and last names of all professors from the Faculty table who have been employed for more than 15 years as of 2025, including those hired in 2010 or earlier.",
+            "SELECT FacFirstName, FacLastName FROM Faculty WHERE FacHireDate < '2011-01-01'");
+
+        query(4,
+            "Retrieve all course numbers from the Offering table that were offered in Summer 2020.",
+            "SELECT DISTINCT CourseNo FROM Offering WHERE OffTerm = 'SUMMER' AND OffYear = 2020");
+
+        query(5,
+            "List the first and last names of all professors from the Faculty table who live in Zip code 98114.",
+            "SELECT FacFirstName, FacLastName FROM Faculty WHERE FacZipCode LIKE '98114%'");
+
+        query(6,
+            "Retrieve the second-highest GPA from the Student table.",
+            "SELECT MAX(StdGPA) AS SecondHighestGPA FROM Student "
+            "WHERE StdGPA < (SELECT MAX(StdGPA) FROM Student)");
+
+        query(7,
+            "Retrieve the first and last names of individuals who appear in both the Student and Faculty tables.",
+            "SELECT s.StdFirstName, s.StdLastName FROM Student s "
+            "INNER JOIN Faculty f ON s.StdNo = f.FacNo");
+
+        query(8,
+            "Retrieve the student number (StdNo), first and last names, and the number of selected courses from the Student and Enrollment tables.",
+            "SELECT s.StdNo, s.StdFirstName, s.StdLastName, COUNT(e.StdNo) AS NumberOfCourses "
+            "FROM Student s LEFT JOIN Enrollment e ON s.StdNo = e.StdNo "
+            "GROUP BY s.StdNo, s.StdFirstName, s.StdLastName");
+
+        query(9,
+            "Retrieve the first and last names of professors, along with their salaries, for the top three highest-paid professors from the Faculty table.",
+            "SELECT FacFirstName, FacLastName, FacSalary FROM Faculty "
+            "ORDER BY FacSalary DESC, FacNo ASC LIMIT 3");
+
+        query(10,
+            "Insert a junior CS student named ALICE SMITH from TOPEKA, KS, Zip 66610-1234, with student number 888-88-8888 and a GPA of 3.85 into the Student table. Then display the updated table using SELECT * FROM Student.",
+            "SELECT * FROM Student",
+            "INSERT INTO Student (StdNo, StdFirstName, StdLastName, StdCity, StdState, StdZip, StdMajor, StdClass, StdGPA) "
+            "VALUES ('888-88-8888', 'ALICE', 'SMITH', 'TOPEKA', 'KS', '66610-1234', 'CS', 'JR', 3.85)");
+
+        query(11,
+            "Retrieve all student information from the Student table for students who do not have any enrollment records in the Enrollment table.",
+            "SELECT s.* FROM Student s WHERE NOT EXISTS "
+            "(SELECT 1 FROM Enrollment e WHERE e.StdNo = s.StdNo)");
+
+        query(12,
+            "Student BOB NORBERT has moved to Overland Park, Kansas (KS). Update the StdCity and StdZip fields in the Student table to reflect this change, and then display the updated table using SELECT * FROM Student.",
+            "SELECT * FROM Student",
+            "UPDATE Student SET StdCity = 'OVERLAND PARK', StdState = 'KS', StdZip = '66212' "
+            "WHERE StdNo = '124-56-7890' AND StdFirstName = 'BOB' AND StdLastName = 'NORBERT'");
+    }
+};
+
+int main() {
+    try {
+        string username, password;
+        cout << "MySQL username: ";
+        getline(cin, username);
+        cout << "MySQL password (input visible): ";
+        getline(cin, password);
+        if (username.empty() || password.empty()) {
+            throw runtime_error("Username and password must not be empty.");
+        }
+        Assignment8 assignment("mysql.eecs.ku.edu", username, password);
+        assignment.createTables();
+        assignment.runQueries();
+        return 0;
+    } catch (const sql::SQLException& error) {
+        cerr << "MySQL error: " << error.what()
+             << "\nError code: " << error.getErrorCode()
+             << "\nSQLState: " << error.getSQLState() << '\n';
+    } catch (const exception& error) {
+        cerr << "Error: " << error.what() << '\n';
+    }
+    return 1;
+}

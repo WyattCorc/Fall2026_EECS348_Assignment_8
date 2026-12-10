@@ -1,0 +1,185 @@
+// Source: Claude; Facade over the MySQL Connector/C++ interface.
+class MySQLFacade { 
+private: // Keeps database handles internal.
+    unique_ptr<sql::Connection> connection; 
+    unique_ptr<sql::Statement> statement; /
+public: // Exposes the constructor and the single method.
+    MySQLFacade(const string& username, const string& password) { 
+        sql::mysql::MySQL_Driver* driver = sql::mysql::get_mysql_driver_instance(); 
+        connection.reset(driver->connect("mysql.eecs.ku.edu", username, password)); 
+        connection->setSchema(username);
+        statement.reset(connection->createStatement()); 
+    } // Ends connection setup.
+    unique_ptr<sql::ResultSet> sqlCommand(string command) { 
+        if (statement->execute(command)) { 
+            return unique_ptr<sql::ResultSet>(statement->getResultSet());
+        } // Ends result check.
+        return nullptr; // Commands such as CREATE and INSERT return no rows.
+    } // Ends command execution.
+}; // Ends MySQLFacade.
+
+// Source: Claude; table definitions from the assignment instructions.
+class TableManager { // Creates the tables and loads them from CSV files.
+private: // Keeps CSV helpers internal.
+    MySQLFacade& db; // Uses the existing Facade without copying it.
+
+    vector<string> parseLine(const string& line) const { // Splits one CSV line into fields.
+        vector<string> fields; // Holds the completed fields.
+        string field; // Builds the current field.
+        char quote = '\0'; // Records the open quote character, if any.
+        for (size_t i = 0; i <= line.size(); ++i) { 
+            char c = i < line.size() ? line[i] : '\0'; 
+            if (quote != '\0' && c != '\0') { // Handles text inside quotes.
+                if (c != quote) field += c; // Keeps ordinary quoted text, including commas.
+                else if (i + 1 < line.size() && line[i + 1] == quote) { field += c; ++i; } // Reads a doubled quote as one.
+                else quote = '\0'; // Closes the quoted text.
+            } else if ((c == '\'' || c == '"') && field.find_first_not_of(" \t") == string::npos) { // Detects an opening quote.
+                quote = c; // Remembers which quote must close the field.
+                field.clear(); // Discards spaces before the quote.
+            } else if (c == ',' || c == '\0') { // Detects the end of a field.
+                size_t first = field.find_first_not_of(" \t\r"); // Finds the first meaningful character.
+                size_t last = field.find_last_not_of(" \t\r"); // Finds the last meaningful character.
+                fields.push_back(first == string::npos ? "" : field.substr(first, last - first + 1)); // Stores the trimmed field.
+                field.clear(); // Prepares for the next field.
+            } else { // Handles ordinary unquoted text.
+                field += c; // Adds the character to the field.
+            } // Ends character handling.
+        } // Ends the character loop.
+        return fields; // Returns all fields.
+    } // Ends line parsing.
+
+    void loadTable(const string& table, const string& filename, string columns) { // Inserts every CSV row.
+        ifstream file(filename); // Opens the CSV file.
+        if (!file) throw runtime_error("Cannot open " + filename); // Reports a missing file.
+        string line; // Holds one line of the file.
+        bool firstRow = true; // Tracks header detection.
+        size_t count = 0; // Counts inserted rows.
+        while (getline(file, line)) { // Reads one line at a time.
+            if (firstRow && line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3); // Removes a byte-order mark.
+            if (line.find_first_not_of(" \t\r,") == string::npos) continue; // Skips blank rows.
+            vector<string> fields = parseLine(line); // Separates the values.
+            if (firstRow) { // Examines the first row.
+                firstRow = false; // Performs this check only once.
+                if (fields[0].find_first_of("0123456789") == string::npos) { 
+                    columns = fields[0]; // Starts the column list from the header.
+                    for (size_t i = 1; i < fields.size(); ++i) columns += ", " + fields[i];
+                    continue;
+                } 
+                if (table == "Student" && fields.size() > 5 && !isdigit(static_cast<unsigned char>(fields[5][0]))) { 
+                    columns = "StdNo, StdFirstName, StdLastName, StdCity, StdState, StdMajor, StdClass, StdGPA, StdZip"; 
+                } 
+            } 
+            string values; // Builds the SQL value list.
+            for (const string& field : fields) { 
+                if (!values.empty()) values += ", "; 
+                if (field.empty() || field == "NULL" || field == "null") { 
+                    values += "NULL"; // Writes SQL NULL without quotes.
+                    continue; // Moves to the next field.
+                } // Ends NULL handling.
+                values += '\''; // Opens the SQL string.
+                for (char c : field) { // Visits each character.
+                    if (c == '\'' || c == '\\') values += c; 
+                    values += c; // Adds the character.
+                } // Ends escaping.
+                values += '\''; // Closes the SQL string.
+            } // Ends value conversion.
+            db.sqlCommand("INSERT INTO " + table + " (" + columns + ") VALUES (" + values + ")"); // Inserts the row.
+            ++count; // Counts the inserted row.
+        } // Ends file reading.
+        if (count == 0) throw runtime_error("No data rows in " + filename); 
+    } // Ends CSV loading.
+
+public: // Exposes table setup to the application.
+    explicit TableManager(MySQLFacade& facade) : db(facade) {} // Shares the Facade.
+    void createTables() { // Recreates and populates the five tables.
+        db.sqlCommand("DROP TABLE IF EXISTS Course, Enrollment, Faculty, Offering, Student"); 
+
+        db.sqlCommand("CREATE TABLE Course (CourseNo CHAR(6), CrsDesc VARCHAR(50), CrsUnits INTEGER, PRIMARY KEY (CourseNo))"); // Creates Course.
+        loadTable("Course", "course.csv", "CourseNo, CrsDesc, CrsUnits"); 
+
+        db.sqlCommand("CREATE TABLE Enrollment (OfferNo INTEGER, StdNo CHAR(11), EnrGrade DECIMAL(3,2), PRIMARY KEY (OfferNo, StdNo))"); // Creates Enrollment.
+        loadTable("Enrollment", "enrollment.csv", "OfferNo, StdNo, EnrGrade"); // Loads Enrollment.
+
+        db.sqlCommand("CREATE TABLE Faculty (FacNo CHAR(11), FacFirstName VARCHAR(30), FacLastName VARCHAR(30), FacCity VARCHAR(30), FacState CHAR(2), FacDept CHAR(10), FacRank CHAR(4), FacSalary DECIMAL(10,2), FacSupervisor CHAR(11), FacHireDate DATE, FacZipCode CHAR(10), PRIMARY KEY (FacNo))"); // Creates Faculty.
+        loadTable("Faculty", "faculty.csv", "FacNo, FacFirstName, FacLastName, FacCity, FacState, FacDept, FacRank, FacSalary, FacSupervisor, FacHireDate, FacZipCode"); // Loads Faculty.
+
+        db.sqlCommand("CREATE TABLE Offering (OfferNo INTEGER, CourseNo CHAR(6), OffTerm CHAR(6), OffYear INTEGER, OffLocation VARCHAR(30), OffTime VARCHAR(10), FacNo CHAR(11), OffDays CHAR(6) DEFAULT 'MW', PRIMARY KEY (OfferNo))"); // Creates Offering.
+        loadTable("Offering", "offering.csv", "OfferNo, CourseNo, OffTerm, OffYear, OffLocation, OffTime, FacNo, OffDays"); // Loads Offering.
+
+        db.sqlCommand("CREATE TABLE Student (StdNo CHAR(11), StdFirstName VARCHAR(50), StdLastName VARCHAR(50), StdCity VARCHAR(50), StdState CHAR(2), StdZip CHAR(10), StdMajor CHAR(6), StdClass CHAR(6), StdGPA DECIMAL(3,2) DEFAULT 0, PRIMARY KEY (StdNo))"); // Creates Student.
+        loadTable("Student", "student.csv", "StdNo, StdFirstName, StdLastName, StdCity, StdState, StdZip, StdMajor, StdClass, StdGPA"); // Loads Student.
+    } // Ends table setup.
+}; // Ends TableManager.
+
+
+class Assignment8 { 
+private: // Keeps application components internal.
+    MySQLFacade db; 
+    TableManager tables; // Creates and loads tables through the Facade.
+    ResultPrinter printer; // Formats query results.
+    void query(int number, const string& description, const string& selectSQL, // Accepts the label and selection.
+               const string& changeSQL = "") { 
+        cout << number << ". " << description << "\n"; // Displays the requirement.
+        if (!changeSQL.empty()) { // Performs a modification when supplied.
+            db.sqlCommand(changeSQL); // Executes the modification.
+            auto affected = db.sqlCommand("SELECT ROW_COUNT()"); // Requests the affected-row count.
+            if (!affected->next() || affected->getInt(1) != 1) { // Verifies exactly one row changed.
+                throw runtime_error("Expected one affected row."); // Stops with a diagnostic.
+            } // Ends validation.
+        } // Ends modification.
+        auto results = db.sqlCommand(selectSQL); // Retrieves the query results.
+        printer.print(*results); // Displays the results.
+    } // Ends the query helper.
+public: // Exposes application setup and execution.
+    Assignment8(const string& username, const string& password) : db(username, password), tables(db) {} // Initializes components.
+    void createTables() { tables.createTables(); } 
+    void runQueries() { // Runs the twelve queries in order.
+        query(1, // Filters students by major.
+            "Retrieve all student information for those whose major is 'IS' from the Student table.", // Description.
+            "SELECT * FROM Student WHERE StdMajor = 'IS'"); // SQL.
+        query(2, // Keeps students with more than two enrollments.
+            "Retrieve the student numbers (StdNo) of students who have enrolled in more than two courses from the Enrollment table.", // Description.
+            "SELECT StdNo FROM Enrollment GROUP BY StdNo HAVING COUNT(*) > 2"); // SQL.
+        query(3, // Includes hires through 2010.
+            "List the first and last names of all professors from the Faculty table who have been employed for more than 15 years as of 2025, including those hired in 2010 or earlier.", // Description.
+            "SELECT FacFirstName, FacLastName FROM Faculty WHERE FacHireDate < '2011-01-01'"); // SQL.
+        query(4, // Lists distinct summer 2020 courses.
+            "Retrieve all course numbers from the Offering table that were offered in Summer 2020.", // Description.
+            "SELECT DISTINCT CourseNo FROM Offering WHERE OffTerm = 'SUMMER' AND OffYear = 2020"); // SQL.
+        query(5, // Matches short and extended ZIP codes.
+            "List the first and last names of all professors from the Faculty table who live in Zip code 98114.", // Description.
+            "SELECT FacFirstName, FacLastName FROM Faculty WHERE FacZipCode LIKE '98114%'"); // SQL.
+        query(6, // Finds the GPA just below the maximum.
+            "Retrieve the second-highest GPA from the Student table.",
+            "SELECT MAX(StdGPA) AS SecondHighestGPA FROM Student " // SQL.
+            "WHERE StdGPA < (SELECT MAX(StdGPA) FROM Student)"); // SQL.
+        query(7, // Matches identification numbers.
+            "Retrieve the first and last names of individuals who appear in both the Student and Faculty tables.", // Description.
+            "SELECT s.StdFirstName, s.StdLastName FROM Student s " // SQL.
+            "INNER JOIN Faculty f ON s.StdNo = f.FacNo"); // SQL.
+        query(8, // Counts enrollments, including zero.
+            "Retrieve the student number (StdNo), first and last names, and the number of selected courses from the Student and Enrollment tables.", // Description.
+            "SELECT s.StdNo, s.StdFirstName, s.StdLastName, COUNT(e.StdNo) AS NumberOfCourses " // SQL.
+            "FROM Student s LEFT JOIN Enrollment e ON s.StdNo = e.StdNo " // SQL.
+            "GROUP BY s.StdNo, s.StdFirstName, s.StdLastName"); // SQL.
+        query(9, // Selects the three highest salaries.
+            "Retrieve the first and last names of professors, along with their salaries, for the top three highest-paid professors from the Faculty table.", // Description.
+            "SELECT FacFirstName, FacLastName, FacSalary FROM Faculty " // SQL.
+            "ORDER BY FacSalary DESC, FacNo ASC LIMIT 3"); // SQL.
+        query(10, // Inserts Alice, then displays students.
+            "Insert a junior CS student named ALICE SMITH from TOPEKA, KS, Zip 66610-1234, with student number 888-88-8888 and a GPA of 3.85 into the Student table. Then display the updated table using SELECT * FROM Student.", // Description.
+            "SELECT * FROM Student", // Selection.
+            "INSERT INTO Student (StdNo, StdFirstName, StdLastName, StdCity, StdState, StdZip, StdMajor, StdClass, StdGPA) " // Insertion.
+            "VALUES ('888-88-8888', 'ALICE', 'SMITH', 'TOPEKA', 'KS', '66610-1234', 'CS', 'JR', 3.85)"); // Values.
+        query(11, // Finds students without enrollments.
+            "Retrieve all student information from the Student table for students who do not have any enrollment records in the Enrollment table.", // Description.
+            "SELECT s.* FROM Student s WHERE NOT EXISTS " 
+            "(SELECT 1 FROM Enrollment e WHERE e.StdNo = s.StdNo)"); 
+        query(12, // Updates Bob, then displays students.
+            "Student BOB NORBERT has moved to Overland Park, Kansas (KS). Update the StdCity and StdZip fields in the Student table to reflect this change, and then display the updated table using SELECT * FROM Student.", // Description.
+            "SELECT * FROM Student", // Selection.
+            // No exact ZIP was specified; 66212 is assumed.
+            "UPDATE Student SET StdCity = 'OVERLAND PARK', StdState = 'KS', StdZip = '66212' " // Update.
+            "WHERE StdNo = '124-56-7890' AND StdFirstName = 'BOB' AND StdLastName = 'NORBERT'"); // Filter.
+    } // Ends the query sequence.
+}; // Ends Assignment8.
